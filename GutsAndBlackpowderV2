@@ -1,0 +1,729 @@
+--[[
+  xevrynxen_gnb.lua — guts & blackpowder
+  fixed spinning neon borders + optimized
+  real damage-hitbox (no float, no invis) + fixed type esp
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local lp = Players.LocalPlayer
+local gui_parent = (gethui and gethui()) or game:GetService("CoreGui") or lp.PlayerGui
+
+--== palette ==--
+local c_bg = Color3.fromRGB(10, 10, 15)
+local c_tab = Color3.fromRGB(15, 15, 20)
+local c_dark = Color3.fromRGB(30, 30, 40)
+local c_blue = Color3.fromRGB(0, 170, 255)
+local c_purple = Color3.fromRGB(170, 0, 255)
+local c_lblue = Color3.fromRGB(100, 200, 255)
+local c_lpurple = Color3.fromRGB(230, 130, 255)
+local c_text = Color3.fromRGB(220, 220, 240)
+local c_dim = Color3.fromRGB(150, 150, 150)
+
+--== esp green theme ==--
+local c_esp_green = Color3.fromRGB(0, 255, 100)
+local c_esp_dgreen = Color3.fromRGB(0, 200, 50)
+
+--== state ==--
+local espRToggled = false
+local espBToggled = false
+local espIToggled = false
+local espCuToogled = false
+local espAllToggled = false
+local espLifeToggled = false
+local lifeEspRunning = false
+local espDistLimit = 0
+local hitboxEnabled = false
+local hitboxSizeValue = 10
+local hitboxTransparency = 0.5
+
+--== zombie type detection ==--
+local typeColors = {
+    Normal = Color3.fromRGB(0, 255, 100),
+    Runner = Color3.fromRGB(255, 30, 30),
+    Bomber = Color3.fromRGB(255, 165, 0),
+    Zapper = Color3.fromRGB(0, 100, 255),
+    Igniter = Color3.fromRGB(255, 255, 0),
+    Cuirassier = Color3.fromRGB(0, 100, 255)
+}
+
+local function getZombieType(z)
+    for _, ch in ipairs(z:GetDescendants()) do
+        local cn = ch.Name:lower()
+        if cn:find("barrel") or cn:find("bomb") then return "Bomber" end
+        if cn:find("whale oil") or cn:find("lantern") or cn:find("ignit") then return "Igniter" end
+        if cn:find("sword") or cn:find("cuirass") or cn:find("saber") then return "Cuirassier" end
+        if cn:find("zap") or cn:find("tesla") or cn:find("electric") then return "Zapper" end
+    end
+    local nm = z.Name:lower()
+    if nm:find("zap") or nm:find("tesla") then return "Zapper" end
+    if nm:find("viral") or nm:find("runner") then return "Runner" end
+    if nm:find("bomber") or nm:find("bomb") then return "Bomber" end
+    if nm:find("igniter") or nm:find("burn") then return "Igniter" end
+    if nm:find("cuirass") or nm:find("cavalry") then return "Cuirassier" end
+    local hum = z:FindFirstChild("Humanoid", true)
+    if hum and hum.WalkSpeed > 16 then return "Runner" end
+    return "Normal"
+end
+
+--== cached zombie list ==--
+local zombieCache = {}
+local typeCache = {}
+local activeHitboxes = {}
+
+local function rebuildZombieCache()
+    table.clear(zombieCache)
+    local zf = workspace:FindFirstChild("Zombies")
+    if zf then
+        for _, c in ipairs(zf:GetChildren()) do
+            if c:IsA("Model") then
+                table.insert(zombieCache, c)
+                if not typeCache[c] then typeCache[c] = getZombieType(c) end
+            end
+        end
+    end
+    local cf = workspace:FindFirstChild("Camera")
+    if cf then
+        for _, c in ipairs(cf:GetChildren()) do
+            if c.Name == "m_Zombie" and c:IsA("Model") then
+                table.insert(zombieCache, c)
+                if not typeCache[c] then typeCache[c] = getZombieType(c) end
+            end
+        end
+    end
+end
+
+--== esp state manager ==--
+local function updateEspState(z)
+    local zType = typeCache[z] or "Normal"
+    local isVisible = false
+    local col = typeColors[zType] or typeColors.Normal
+
+    if espAllToggled then isVisible = true
+    elseif espRToggled and zType == "Runner" then isVisible = true
+    elseif espBToggled and zType == "Bomber" then isVisible = true
+    elseif espIToggled and zType == "Igniter" then isVisible = true
+    elseif espCuToogled and zType == "Cuirassier" then isVisible = true
+    end
+
+    if isVisible and espDistLimit > 0 then
+        local lpChar = lp.Character
+        local lpHrp = lpChar and lpChar:FindFirstChild("HumanoidRootPart", true)
+        local zHrp = z:FindFirstChild("HumanoidRootPart", true) or z:FindFirstChildWhichIsA("BasePart")
+        if lpHrp and zHrp then
+            if (lpHrp.Position - zHrp.Position).Magnitude > espDistLimit then isVisible = false end
+        end
+    end
+
+    local h = z:FindFirstChild("XevrynXen_ESP")
+    if not h and isVisible then
+        h = Instance.new("Highlight")
+        h.Name = "XevrynXen_ESP"
+        h.Adornee = z
+        h.FillTransparency = 0.5
+        h.OutlineColor = c_esp_green
+        h.OutlineTransparency = 0
+        h.Parent = z
+    end
+
+    if h then
+        if h.FillColor ~= col then h.FillColor = col end
+        if h.Enabled ~= isVisible then h.Enabled = isVisible end
+        if not isVisible and not espAllToggled and not espRToggled and not espBToggled and not espIToggled and not espCuToogled then
+            h:Destroy()
+        end
+    end
+end
+
+--== real damage-hitbox (recursive, no float, no invis) ==--
+local hbPartsList = {"Head", "UpperTorso", "LowerTorso", "Torso", "Chest", "Hitbox"}
+
+local function applyRealHitbox(z, state)
+    for _, pName in ipairs(hbPartsList) do
+        local part = z:FindFirstChild(pName, true)
+        if part and part:IsA("BasePart") then
+            if state then
+                if not part:GetAttribute("XX_OSize") then
+                    part:SetAttribute("XX_OSize", part.Size)
+                    part:SetAttribute("XX_OMat", part.Material.Name)
+                    part:SetAttribute("XX_OCol", part.Color)
+                    part:SetAttribute("XX_OTrans", part.Transparency)
+                    part:SetAttribute("XX_OCanCollide", part.CanCollide)
+                    part:SetAttribute("XX_OMassless", part.Massless)
+                end
+                part.Size = Vector3.new(hitboxSizeValue, hitboxSizeValue, hitboxSizeValue)
+                part.Material = Enum.Material.Neon
+                part.Color = c_esp_green
+                part.Transparency = hitboxTransparency
+                part.CanCollide = false
+                part.Massless = true
+            else
+                local oSize = part:GetAttribute("XX_OSize")
+                if oSize then
+                    part.Size = oSize
+                    local oMat = part:GetAttribute("XX_OMat")
+                    if oMat then part.Material = Enum.Material[oMat] end
+                    local oCol = part:GetAttribute("XX_OCol")
+                    if oCol then part.Color = oCol end
+                    local oTrans = part:GetAttribute("XX_OTrans")
+                    if oTrans then part.Transparency = oTrans end
+                    local oCanCollide = part:GetAttribute("XX_OCanCollide")
+                    if oCanCollide ~= nil then part.CanCollide = oCanCollide end
+                    local oMassless = part:GetAttribute("XX_OMassless")
+                    if oMassless ~= nil then part.Massless = oMassless end
+                    part:SetAttribute("XX_OSize", nil)
+                    part:SetAttribute("XX_OMat", nil)
+                    part:SetAttribute("XX_OCol", nil)
+                    part:SetAttribute("XX_OTrans", nil)
+                    part:SetAttribute("XX_OCanCollide", nil)
+                    part:SetAttribute("XX_OMassless", nil)
+                end
+            end
+        end
+    end
+end
+
+local function updateAllHitboxes()
+    if hitboxEnabled then
+        for _, z in ipairs(zombieCache) do
+            applyRealHitbox(z, true)
+            activeHitboxes[z] = true
+        end
+    else
+        for z, _ in pairs(activeHitboxes) do
+            applyRealHitbox(z, false)
+        end
+        table.clear(activeHitboxes)
+    end
+end
+
+--== zombie events ==--
+local function onZombieAdded(z)
+    if not z:IsA("Model") then return end
+    table.insert(zombieCache, z)
+    typeCache[z] = getZombieType(z)
+    task.wait(0.5)
+    typeCache[z] = getZombieType(z)
+    updateEspState(z)
+    if hitboxEnabled then 
+        applyRealHitbox(z, true)
+        activeHitboxes[z] = true
+    end
+end
+
+local function onZombieRemoved(z)
+    typeCache[z] = nil
+    activeHitboxes[z] = nil
+    for i, v in ipairs(zombieCache) do
+        if v == z then table.remove(zombieCache, i) break end
+    end
+end
+
+local zf = workspace:FindFirstChild("Zombies")
+if zf then
+    zf.ChildAdded:Connect(onZombieAdded)
+    zf.ChildRemoved:Connect(onZombieRemoved)
+end
+local cf = workspace:FindFirstChild("Camera")
+if cf then
+    cf.ChildAdded:Connect(function(c) if c.Name == "m_Zombie" then onZombieAdded(c) end end)
+    cf.ChildRemoved:Connect(onZombieRemoved)
+end
+
+rebuildZombieCache()
+
+--== throttled render loop ==--
+local tickAccum = 0
+RunService.Heartbeat:Connect(function(dt)
+    tickAccum = tickAccum + dt
+    if tickAccum < 0.1 then return end
+    tickAccum = 0
+    for _, z in ipairs(zombieCache) do
+        updateEspState(z)
+        if hitboxEnabled and not activeHitboxes[z] then
+            applyRealHitbox(z, true)
+            activeHitboxes[z] = true
+        end
+    end
+end)
+
+--== player life esp ==--
+local function checkPlayersLife()
+    if espLifeToggled and not lifeEspRunning then
+        lifeEspRunning = true
+        task.spawn(function()
+            while espLifeToggled and lifeEspRunning do
+                local pf = workspace:FindFirstChild("Players")
+                if pf then
+                    for _, v in ipairs(pf:GetChildren()) do
+                        if v ~= lp.Character then
+                            local hum = v:FindFirstChild('Humanoid')
+                            local h = v:FindFirstChild('XevrynXen_Life')
+                            if hum and hum.Health < 60 and hum.Health > 0 then
+                                if not h then
+                                    h = Instance.new('Highlight')
+                                    h.Name = 'XevrynXen_Life'
+                                    h.Adornee = v
+                                    h.FillColor = Color3.fromRGB(255, 169, 108)
+                                    h.FillTransparency = 0.8
+                                    h.OutlineColor = Color3.fromRGB(255, 206, 108)
+                                    h.OutlineTransparency = 0.2
+                                    h.Parent = v
+                                end
+                            else
+                                if h then h:Destroy() end
+                            end
+                        end
+                    end
+                end
+                task.wait(1)
+            end
+            lifeEspRunning = false
+        end)
+    end
+end
+
+--== cleanup old gui ==--
+local oldGui = gui_parent:FindFirstChild("XevrynXen_GnB")
+if oldGui then oldGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "XevrynXen_GnB"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = gui_parent
+
+--== global drag system ==--
+local dragIcons = {}
+local anyDragging = false
+local function makeDraggable(guiObject)
+    local state = {dragging = false, start = nil, pos = nil}
+    dragIcons[guiObject] = state
+    guiObject.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            state.dragging = true
+            state.start = input.Position
+            state.pos = guiObject.Position
+            anyDragging = true
+        end
+    end)
+end
+
+UserInputService.InputChanged:Connect(function(input)
+    if not anyDragging then return end
+    if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+    for obj, state in pairs(dragIcons) do
+        if state.dragging then
+            local d = input.Position - state.start
+            obj.Position = UDim2.new(state.pos.X.Scale, state.pos.X.Offset + d.X, state.pos.Y.Scale, state.pos.Y.Offset + d.Y)
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        anyDragging = false
+        for _, state in pairs(dragIcons) do state.dragging = false end
+    end
+end)
+
+--== spinning stroke helper ==--
+local activeTweens = {}
+local function spinStroke(stroke, speed)
+    local g = Instance.new("UIGradient", stroke)
+    g.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, c_blue),
+        ColorSequenceKeypoint.new(0.35, c_blue),
+        ColorSequenceKeypoint.new(0.50, c_lpurple),
+        ColorSequenceKeypoint.new(0.65, c_purple),
+        ColorSequenceKeypoint.new(1.00, c_purple)
+    })
+    local tw = TweenService:Create(g, TweenInfo.new(speed, Enum.EasingStyle.Linear, Enum.EasingDirection.In, -1, false, 0), {Rotation = 360})
+    tw:Play()
+    table.insert(activeTweens, tw)
+end
+
+--== toggle icon ==--
+local ToggleIcon = Instance.new("ImageButton")
+ToggleIcon.Name = "ToggleIcon"
+ToggleIcon.Size = UDim2.new(0, 54, 0, 54)
+ToggleIcon.Position = UDim2.new(0.03, 0, 0.15, 0)
+ToggleIcon.BackgroundColor3 = c_bg
+ToggleIcon.BackgroundTransparency = 0.5
+ToggleIcon.BorderSizePixel = 0
+ToggleIcon.ScaleType = Enum.ScaleType.Fit
+ToggleIcon.Parent = ScreenGui
+
+local IconCorner = Instance.new("UICorner", ToggleIcon)
+IconCorner.CornerRadius = UDim.new(1, 0)
+
+local IconStroke = Instance.new("UIStroke", ToggleIcon)
+IconStroke.Thickness = 3
+IconStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+IconStroke.Color = c_purple
+IconStroke.Transparency = 0.05
+spinStroke(IconStroke, 3)
+
+local FallbackText = Instance.new("TextLabel")
+FallbackText.Size = UDim2.new(1, 0, 1, 0)
+FallbackText.BackgroundTransparency = 1
+FallbackText.Text = "X"
+FallbackText.Font = Enum.Font.GothamBold
+FallbackText.TextSize = 24
+FallbackText.TextColor3 = c_lblue
+FallbackText.Parent = ToggleIcon
+
+local FallbackGrad = Instance.new("UIGradient", FallbackText)
+FallbackGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, c_lblue),
+    ColorSequenceKeypoint.new(0.5, c_lpurple),
+    ColorSequenceKeypoint.new(1, c_lblue)
+})
+local fbTw = TweenService:Create(FallbackGrad, TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true, 0), {Offset = Vector2.new(0.5, 0)})
+fbTw:Play()
+table.insert(activeTweens, fbTw)
+
+makeDraggable(ToggleIcon)
+
+--== main frame ==--
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 540, 0, 420)
+MainFrame.Position = UDim2.new(0.5, -270, 0.5, -210)
+MainFrame.BackgroundColor3 = c_bg
+MainFrame.BackgroundTransparency = 0.5
+MainFrame.BorderSizePixel = 0
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner", MainFrame)
+MainCorner.CornerRadius = UDim.new(0, 10)
+
+local MainStroke = Instance.new("UIStroke", MainFrame)
+MainStroke.Thickness = 3
+MainStroke.Transparency = 0.05
+MainStroke.Color = c_purple
+spinStroke(MainStroke, 4)
+
+makeDraggable(MainFrame)
+
+--== header ==--
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.BackgroundColor3 = c_tab
+Header.BackgroundTransparency = 0.3
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+
+local Title = Instance.new("TextLabel")
+Title.Text = "XevrynXen | Guts & Blackpowder"
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 16
+Title.Position = UDim2.new(0, 15, 0, 0)
+Title.Size = UDim2.new(0, 320, 1, 0)
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.BackgroundTransparency = 1
+Title.Parent = Header
+
+local TitleGrad = Instance.new("UIGradient", Title)
+TitleGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, c_lblue),
+    ColorSequenceKeypoint.new(0.5, c_lpurple),
+    ColorSequenceKeypoint.new(1, c_lblue)
+})
+local titleTw = TweenService:Create(TitleGrad, TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true, 0), {Offset = Vector2.new(0.5, 0)})
+titleTw:Play()
+table.insert(activeTweens, titleTw)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Text = "✕"
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 14
+CloseBtn.TextColor3 = c_dim
+CloseBtn.Size = UDim2.new(0, 30, 0, 30)
+CloseBtn.Position = UDim2.new(1, -35, 0, 5)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Parent = Header
+
+--== tab bar ==--
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, 0, 0, 35)
+TabBar.Position = UDim2.new(0, 0, 0, 40)
+TabBar.BackgroundColor3 = c_tab
+TabBar.BackgroundTransparency = 0.3
+TabBar.BorderSizePixel = 0
+TabBar.Parent = MainFrame
+
+local TabList = Instance.new("UIListLayout")
+TabList.FillDirection = Enum.FillDirection.Horizontal
+TabList.SortOrder = Enum.SortOrder.LayoutOrder
+TabList.Padding = UDim.new(0, 4)
+TabList.Parent = TabBar
+
+local tabButtons = {}
+local tabFrames = {}
+local activeSlider = nil
+
+local function createTab(name)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 130, 1, 0)
+    btn.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    btn.BackgroundTransparency = 0.2
+    btn.BorderSizePixel = 0
+    btn.Text = name
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.TextColor3 = c_dim
+    btn.Parent = TabBar
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local stroke = Instance.new("UIStroke", btn)
+    stroke.Thickness = 2
+    stroke.Transparency = 1
+    stroke.Color = c_purple
+    spinStroke(stroke, 2.5)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -20, 1, -85)
+    scroll.Position = UDim2.new(0, 10, 0, 80)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.Visible = false
+    scroll.Parent = MainFrame
+
+    local list = Instance.new("UIListLayout")
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+    list.Padding = UDim.new(0, 8)
+    list.Parent = scroll
+
+    table.insert(tabButtons, btn)
+    table.insert(tabFrames, scroll)
+
+    btn.MouseButton1Click:Connect(function()
+        for i, b in ipairs(tabButtons) do
+            b.TextColor3 = c_dim
+            b.BackgroundTransparency = 0.2
+            tabFrames[i].Visible = false
+            local s = b:FindFirstChildWhichIsA("UIStroke")
+            if s then s.Transparency = 1 end
+        end
+        btn.TextColor3 = c_lblue
+        btn.BackgroundTransparency = 0.1
+        scroll.Visible = true
+        activeSlider = nil
+        stroke.Transparency = 0.05
+    end)
+
+    if #tabButtons == 1 then
+        btn.TextColor3 = c_lblue
+        btn.BackgroundTransparency = 0.1
+        scroll.Visible = true
+        stroke.Transparency = 0.05
+    end
+
+    return scroll
+end
+
+local VisTab = createTab("Visuals")
+local CombatTab = createTab("Combat")
+local PlayerTab = createTab("Players")
+
+--== ui factories ==--
+local function createToggle(parent, name, defaultState, callback)
+    local Frame = Instance.new("Frame")
+    Frame.Size = UDim2.new(1, -10, 0, 42)
+    Frame.BackgroundColor3 = c_tab
+    Frame.BackgroundTransparency = 0.15
+    Frame.BorderSizePixel = 0
+    Frame.Parent = parent
+    Instance.new("UICorner", Frame).CornerRadius = UDim.new(0, 6)
+
+    local Label = Instance.new("TextLabel")
+    Label.Text = name
+    Label.Font = Enum.Font.Gotham
+    Label.TextSize = 14
+    Label.TextColor3 = c_text
+    Label.Position = UDim2.new(0, 12, 0, 0)
+    Label.Size = UDim2.new(0.7, 0, 1, 0)
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.BackgroundTransparency = 1
+    Label.Parent = Frame
+
+    local SwitchBtn = Instance.new("TextButton")
+    SwitchBtn.Size = UDim2.new(0, 44, 0, 22)
+    SwitchBtn.Position = UDim2.new(1, -54, 0.5, -11)
+    SwitchBtn.BackgroundColor3 = defaultState and c_purple or c_dark
+    SwitchBtn.BorderSizePixel = 0
+    SwitchBtn.Text = ""
+    SwitchBtn.Parent = Frame
+    Instance.new("UICorner", SwitchBtn).CornerRadius = UDim.new(1, 0)
+
+    local Circle = Instance.new("Frame")
+    Circle.Size = UDim2.new(0, 18, 0, 18)
+    Circle.Position = defaultState and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+    Circle.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    Circle.BorderSizePixel = 0
+    Circle.Parent = SwitchBtn
+    Instance.new("UICorner", Circle).CornerRadius = UDim.new(1, 0)
+
+    local state = defaultState
+    local function updateVisual()
+        local targetPos = state and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+        local targetColor = state and c_purple or c_dark
+        TweenService:Create(Circle, TweenInfo.new(0.2), {Position = targetPos}):Play()
+        TweenService:Create(SwitchBtn, TweenInfo.new(0.2), {BackgroundColor3 = targetColor}):Play()
+    end
+
+    SwitchBtn.MouseButton1Click:Connect(function()
+        state = not state
+        updateVisual()
+        callback(state)
+    end)
+end
+
+UserInputService.InputChanged:Connect(function(input)
+    if activeSlider and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+        activeSlider.update(input.Position)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        activeSlider = nil
+    end
+end)
+
+local function createSlider(parent, name, min, max, default, callback)
+    local Frame = Instance.new("Frame")
+    Frame.Size = UDim2.new(1, -10, 0, 42)
+    Frame.BackgroundColor3 = c_tab
+    Frame.BackgroundTransparency = 0.15
+    Frame.BorderSizePixel = 0
+    Frame.Parent = parent
+    Instance.new("UICorner", Frame).CornerRadius = UDim.new(0, 6)
+
+    local Label = Instance.new("TextLabel")
+    Label.Text = name .. ": " .. tostring(default)
+    Label.Font = Enum.Font.Gotham
+    Label.TextSize = 14
+    Label.TextColor3 = c_text
+    Label.Position = UDim2.new(0, 12, 0, 0)
+    Label.Size = UDim2.new(1, -20, 0, 20)
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.BackgroundTransparency = 1
+    Label.Parent = Frame
+
+    local slider = Instance.new("Frame")
+    slider.Size = UDim2.new(1, -24, 0, 4)
+    slider.Position = UDim2.new(0, 12, 0, 30)
+    slider.BackgroundColor3 = c_dark
+    slider.BorderSizePixel = 0
+    slider.Parent = Frame
+    Instance.new("UICorner", slider).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame")
+    local pct = (default - min) / (max - min)
+    fill.Size = UDim2.new(pct, 0, 1, 0)
+    fill.BackgroundColor3 = c_blue
+    fill.BorderSizePixel = 0
+    fill.Parent = slider
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    local fillGrad = Instance.new("UIGradient", fill)
+    fillGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, c_blue),
+        ColorSequenceKeypoint.new(0.5, c_lpurple),
+        ColorSequenceKeypoint.new(1, c_blue)
+    })
+    local fillTw = TweenService:Create(fillGrad, TweenInfo.new(1.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true, 0), {Offset = Vector2.new(0.5, 0)})
+    fillTw:Play()
+    table.insert(activeTweens, fillTw)
+
+    local val = default
+    local function update(p)
+        local absPos = slider.AbsolutePosition.X
+        local absSize = slider.AbsoluteSize.X
+        if absSize <= 0 then return end
+        local newPct = math.clamp((p.X - absPos) / absSize, 0, 1)
+        val = math.round(min + (max - min) * newPct)
+        fill.Size = UDim2.new(newPct, 0, 1, 0)
+        Label.Text = name .. ": " .. tostring(val)
+        if callback then callback(val) end
+    end
+
+    slider.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            activeSlider = {update = update}
+            update(input.Position)
+        end
+    end)
+end
+
+local function createButton(parent, name, callback)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -10, 0, 36)
+    btn.BackgroundColor3 = c_purple
+    btn.BackgroundTransparency = 0.1
+    btn.BorderSizePixel = 0
+    btn.Text = name
+    btn.Font = Enum.Font.GothamBold
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.TextSize = 13
+    btn.Parent = parent
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local btnGrad = Instance.new("UIGradient", btn)
+    btnGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, c_blue),
+        ColorSequenceKeypoint.new(1, c_purple)
+    })
+    btnGrad.Rotation = 0
+    btn.MouseButton1Click:Connect(callback)
+end
+
+--== build controls ==--
+createToggle(VisTab, "ESP Runner (Red)", false, function(v) espRToggled = v end)
+createToggle(VisTab, "ESP Bomber (Orange)", false, function(v) espBToggled = v end)
+createToggle(VisTab, "ESP Igniter (Yellow)", false, function(v) espIToggled = v end)
+createToggle(VisTab, "ESP Cuirassier (Blue)", false, function(v) espCuToogled = v end)
+createToggle(VisTab, "Zombie ESP (All — Green)", false, function(v) espAllToggled = v end)
+createSlider(VisTab, "ESP Distance Limit (0=Inf)", 0, 2000, espDistLimit, function(v) espDistLimit = v end)
+
+createToggle(CombatTab, "Hitbox Expander (Real)", false, function(v)
+    hitboxEnabled = v
+    updateAllHitboxes()
+end)
+createSlider(CombatTab, "Hitbox Size", 1, 30, hitboxSizeValue, function(v)
+    hitboxSizeValue = v
+    if hitboxEnabled then updateAllHitboxes() end
+end)
+createSlider(CombatTab, "Hitbox Opacity (100=Solid)", 0, 100, 50, function(v)
+    hitboxTransparency = 1 - (v / 100)
+    if hitboxEnabled then updateAllHitboxes() end
+end)
+createButton(CombatTab, "Refresh Hitboxes", function() updateAllHitboxes() end)
+
+createToggle(PlayerTab, "Medic Player ESP", false, function(v)
+    espLifeToggled = v
+    checkPlayersLife()
+end)
+
+--== menu toggle tween ==--
+local isOpen = true
+local function toggleUI()
+    isOpen = not isOpen
+    local targetSize = isOpen and UDim2.new(0, 540, 0, 420) or UDim2.new(0, 0, 0, 0)
+    if isOpen then MainFrame.Visible = true end
+    local tween = TweenService:Create(MainFrame, TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Size = targetSize})
+    tween:Play()
+    tween.Completed:Connect(function()
+        if not isOpen then MainFrame.Visible = false end
+    end)
+end
+
+ToggleIcon.MouseButton1Click:Connect(toggleUI)
+CloseBtn.MouseButton1Click:Connect(toggleUI)
+
+print("⬤ XevrynXen | Guts & Blackpowder loaded — float/invis bug fixed + optimized")
